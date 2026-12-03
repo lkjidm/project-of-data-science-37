@@ -6,7 +6,7 @@ from sklearn.model_selection import train_test_split
 from xgboost import XGBRegressor
 
 # Load dataset
-df = pd.read_csv("data/raw_papers.csv")
+df = pd.read_csv("data/dataset.csv")
 
 # Rename columns to match the application
 column_map = {

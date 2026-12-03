@@ -159,21 +159,23 @@ if st.sidebar.button("Reset to default values"):
   st.session_state["sim_layer"] = float(default_layer)
   st.session_state["sim_spot"] = float(default_spot)
 
-sim_power = st.sidebar.slider(
+sim_power = st.sidebar.number_input(
     "Laser Power P (W)",
     min_value=30.0,
     max_value=600.0,
     value=float(default_power),
     step=1.0,
+    format="%.3f",
     key="sim_power",
 )
 
-sim_speed = st.sidebar.slider(
+sim_speed = st.sidebar.number_input(
     "Scan Speed v (mm/s)",
     min_value=100.0,
     max_value=3500.0,
     value=float(default_speed),
     step=1.0,
+    format="%.3f",
     key="sim_speed",
 )
 
