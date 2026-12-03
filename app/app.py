@@ -32,7 +32,7 @@ def _safe_median(series: pd.Series, fallback: float) -> float:
 def load_literature_data():
   # Load the curated dataset relative to project root
   base_dir = Path(__file__).resolve().parent.parent
-  csv_path = base_dir / "data" / "raw_papers.csv"
+  csv_path = base_dir / "data" / "dataset.csv"
 
   if csv_path.exists():
     data = pd.read_csv(csv_path)
