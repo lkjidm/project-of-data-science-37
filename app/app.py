@@ -16,7 +16,7 @@ st.set_page_config(
 st.title("🔬 Metal LPBF Literature Database & ML Simulator")
 st.markdown(
     "A research-focused MVP integrating curated literature data (316L & 18Ni300)"
-    " with machine learning-driven process parameter prediction."
+    " with material-specific machine learning prediction."
 )
 
 
@@ -25,6 +25,11 @@ def _safe_median(series: pd.Series, fallback: float) -> float:
   numeric_col = pd.to_numeric(series, errors="coerce")
   med = numeric_col.median()
   return float(med) if pd.notna(med) else fallback
+
+
+def sanitize_material_name(material: str) -> str:
+  # Match model filename convention used in model.py
+  return re.sub(r"[^A-Za-z0-9_-]+", "_", str(material).strip())
 
 
 # 2. Data Loading Function with Caching
@@ -54,6 +59,7 @@ def load_literature_data():
         "Printer Model": "printer_model",
         "DOI": "doi",
         "Microhadness (HV)": "microhardness_hv",
+        "Microhardness (HV)": "microhardness_hv",
     }
 
     data = data.rename(columns=column_map)
@@ -209,55 +215,105 @@ sim_spot = st.sidebar.number_input(
     key="sim_spot",
 )
 
-# 4. Machine Learning Model Inference
-base_dir = Path(__file__).resolve().parent.parent
-model_path = base_dir / "models" / "porosity_xgb_model.pkl"
+# Map parameter column keys to human-readable labels and simulated values
+param_labels = {
+    "scan_speed_mm_s": "Scan Speed (mm/s)",
+    "laser_power_w": "Laser Power (W)",
+    "hatch_distance_mm": "Hatch Distance (mm)",
+    "layer_thickness_mm": "Layer Thickness (mm)",
+    "spot_size_mm": "Laser Spot Size (mm)",
+}
+
+sim_param_values = {
+    "scan_speed_mm_s": sim_speed,
+    "laser_power_w": sim_power,
+    "hatch_distance_mm": sim_hatch,
+    "layer_thickness_mm": sim_layer,
+    "spot_size_mm": sim_spot,
+}
+
+
+# 4. Material-Specific Machine Learning Model Inference
+@st.cache_resource
+def load_material_xgb_artifact(material: str):
+  # Prefer material-specific model first, then fall back to global model
+  base_dir = Path(__file__).resolve().parent.parent
+  safe_name = sanitize_material_name(material)
+  specific_path = base_dir / "models" / f"porosity_xgb_{safe_name}.pkl"
+  global_path = base_dir / "models" / "porosity_xgb_model.pkl"
+
+  if specific_path.exists():
+    return joblib.load(specific_path), specific_path, True
+  if global_path.exists():
+    return joblib.load(global_path), global_path, False
+  return None, specific_path, False
+
+
 used_ml_model = False
+model_status_msg = ""
+artifact, resolved_model_path, is_material_specific = load_material_xgb_artifact(
+    sim_material
+)
 
-try:
-  artifact = joblib.load(model_path)
-  if isinstance(artifact, dict) and "model" in artifact:
-    ml_model = artifact["model"]
-    feature_cols = artifact.get(
-        "features",
-        [
-            "laser_power_w",
-            "scan_speed_mm_s",
-            "hatch_distance_mm",
-            "layer_thickness_mm",
-            "spot_size_mm",
-        ],
+if artifact is not None:
+  try:
+    if isinstance(artifact, dict) and "model" in artifact:
+      ml_model = artifact["model"]
+      feature_cols = artifact.get(
+          "features",
+          [
+              "laser_power_w",
+              "scan_speed_mm_s",
+              "hatch_distance_mm",
+              "layer_thickness_mm",
+              "spot_size_mm",
+          ],
+      )
+      medians_map = artifact.get("feature_medians", {})
+    else:
+      ml_model = artifact
+      feature_cols = [
+          "laser_power_w",
+          "scan_speed_mm_s",
+          "hatch_distance_mm",
+          "layer_thickness_mm",
+          "spot_size_mm",
+      ]
+      medians_map = {}
+
+    row_dict = {
+        col: sim_param_values.get(col, medians_map.get(col, 0.0))
+        for col in feature_cols
+    }
+    input_features = pd.DataFrame([row_dict])[feature_cols]
+    pred_porosity = float(ml_model.predict(input_features)[0])
+    used_ml_model = True
+    scope_tag = (
+        f"Material-Specific ({sim_material})"
+        if is_material_specific
+        else "Global Combined Fallback"
     )
-    medians_map = artifact.get("feature_medians", {})
-  else:
-    ml_model = artifact
-    feature_cols = [
-        "laser_power_w",
-        "scan_speed_mm_s",
-        "hatch_distance_mm",
-        "layer_thickness_mm",
-        "spot_size_mm",
-    ]
-    medians_map = {}
-
-  candidate_values = {
-      "laser_power_w": sim_power,
-      "scan_speed_mm_s": sim_speed,
-      "hatch_distance_mm": sim_hatch,
-      "layer_thickness_mm": sim_layer,
-      "spot_size_mm": sim_spot,
-  }
-  row_dict = {
-      col: candidate_values.get(col, medians_map.get(col, 0.0))
-      for col in feature_cols
-  }
-  input_features = pd.DataFrame([row_dict])[feature_cols]
-  pred_porosity = float(ml_model.predict(input_features)[0])
-  used_ml_model = True
-except Exception:
-  # Heuristic fallback when trained model file is not yet available
-  ratio_term = (sim_speed / max(sim_power, 1.0)) * (sim_hatch / max(sim_layer, 0.001))
+    model_status_msg = (
+        f"Active Prediction Engine: XGBoost [{scope_tag}]"
+        f" (`{resolved_model_path.name}`)"
+    )
+  except Exception as e:
+    ratio_term = (sim_speed / max(sim_power, 1.0)) * (
+        sim_hatch / max(sim_layer, 0.001)
+    )
+    pred_porosity = max(0.02, min(5.0, float(0.15 * ratio_term)))
+    model_status_msg = (
+        f"Heuristic Fallback Active (XGBoost inference error: {e})"
+    )
+else:
+  ratio_term = (sim_speed / max(sim_power, 1.0)) * (
+      sim_hatch / max(sim_layer, 0.001)
+  )
   pred_porosity = max(0.02, min(5.0, float(0.15 * ratio_term)))
+  model_status_msg = (
+      "Heuristic Fallback Active (Model not found at"
+      f" `{resolved_model_path}`)"
+  )
 
 # 5. Main Workspace Tabs
 tab1, tab2, tab3, tab4 = st.tabs([
@@ -268,11 +324,13 @@ tab1, tab2, tab3, tab4 = st.tabs([
 ])
 
 with tab1:
-  st.subheader("Scan Speed vs. Laser Power (Porosity Color Map + Simulation)")
+  st.subheader("Interactive 5D Process Parameter Space & Porosity Simulation")
+
   if used_ml_model:
-    st.success(f"✅ {used_ml_model} trained ML model used for porosity prediction.")
+    st.success(f"✅ {model_status_msg}")
   else:
-    st.warning(f"⚠️ {used_ml_model} trained ML model not found. Using heuristic fallback. ")
+    st.warning(f"⚠️ {model_status_msg}")
+
   col1, col2, col3 = st.columns(3)
   col1.metric(
       label="Simulated Scan Speed / Power",
@@ -280,7 +338,11 @@ with tab1:
   )
 
   col2.metric(
-      label="ML Predicted Porosity",
+      label=(
+          f"XGBoost Predicted Porosity ({sim_material})"
+          if used_ml_model
+          else "Heuristic Estimated Porosity"
+      ),
       value=f"{pred_porosity:.3f} %",
       delta=(
           "Low-Porosity Ref (<0.5%)"
@@ -293,24 +355,38 @@ with tab1:
   col3.metric(
       label="Selected Alloy Profile",
       value=sim_material,
-      help=(
-          "Using trained ML model"
-          if used_ml_model
-          else "Using fallback heuristic estimate"
-      ),
   )
 
   st.markdown("---")
 
-  scatter_df = plot_df.dropna(
-      subset=["scan_speed_mm_s", "laser_power_w", "porosity_num"]
-  ).copy()
+  # Axis selectors enabling exploration across all 5 independent parameters
+  axis_options = list(param_labels.keys())
+  ax_col1, ax_col2 = st.columns(2)
+  with ax_col1:
+    x_col = st.selectbox(
+        "Select X-Axis Parameter",
+        options=axis_options,
+        index=0,  # Default: scan_speed_mm_s
+        format_func=lambda k: param_labels[k],
+    )
+  with ax_col2:
+    y_col = st.selectbox(
+        "Select Y-Axis Parameter",
+        options=axis_options,
+        index=1,  # Default: laser_power_w
+        format_func=lambda k: param_labels[k],
+    )
+
+  scatter_df = plot_df.dropna(subset=[x_col, y_col, "porosity_num"]).copy()
 
   desired_hover = [
       "publication_id",
       "material_name",
+      "laser_power_w",
+      "scan_speed_mm_s",
       "hatch_distance_mm",
       "layer_thickness_mm",
+      "spot_size_mm",
       "porosity_pct",
       "microhardness_hv",
   ]
@@ -319,17 +395,18 @@ with tab1:
   if not scatter_df.empty:
     fig = px.scatter(
         scatter_df,
-        x="scan_speed_mm_s",
-        y="laser_power_w",
+        x=x_col,
+        y=y_col,
         color="porosity_num",
         color_continuous_scale="Turbo",
         hover_data=safe_hover_data,
         title=(
-            "Process Space (Scan Speed vs. Laser Power) Colored by Porosity (%)"
+            f"Process Space ({param_labels[x_col]} vs. {param_labels[y_col]})"
+            " Colored by Porosity (%)"
         ),
         labels={
-            "scan_speed_mm_s": "Scan Speed (mm/s)",
-            "laser_power_w": "Laser Power (W)",
+            x_col: param_labels[x_col],
+            y_col: param_labels[y_col],
             "porosity_num": "Porosity (%)",
         },
     )
@@ -340,10 +417,12 @@ with tab1:
         showlegend=False,
     )
 
-    # Overlay user's simulated target as a prominent red star with a clear legend entry
+    # Overlay user's simulated target mapped onto the chosen X and Y axes
+    sim_x = sim_param_values[x_col]
+    sim_y = sim_param_values[y_col]
     fig.add_scatter(
-        x=[sim_speed],
-        y=[sim_power],
+        x=[sim_x],
+        y=[sim_y],
         mode="markers",
         marker=dict(
             size=22,
@@ -355,8 +434,8 @@ with tab1:
         hovertemplate=(
             "<b>Simulation Target</b><br>"
             f"Alloy: {sim_material}<br>"
-            "Scan Speed: %{x:.1f} mm/s<br>"
-            "Laser Power: %{y:.1f} W<br>"
+            f"{param_labels[x_col]}: %{{x}}<br>"
+            f"{param_labels[y_col]}: %{{y}}<br>"
             f"Predicted Porosity: {pred_porosity:.3f}%<extra></extra>"
         ),
         showlegend=True,
@@ -378,8 +457,8 @@ with tab1:
     st.plotly_chart(fig, use_container_width=True)
   else:
     st.warning(
-        "No valid records with Scan Speed, Laser Power, and Porosity match the"
-        " current filter."
+        f"No valid records with {param_labels[x_col]}, {param_labels[y_col]},"
+        " and Porosity match the current filter."
     )
 
 with tab2:
@@ -394,7 +473,7 @@ with tab3:
   st.subheader("Process Window Density Contours")
   st.markdown(
       "Process parameter mapping across Scan Speed and Laser Power colored by"
-      " average porosity."
+      " average porosity (reversed Viridis scale: brighter = lower porosity)."
   )
   heatmap_df = plot_df.dropna(
       subset=["scan_speed_mm_s", "laser_power_w", "porosity_num"]
@@ -406,7 +485,7 @@ with tab3:
         y="laser_power_w",
         z="porosity_num",
         histfunc="avg",
-        color_continuous_scale="Viridis",
+        color_continuous_scale="Viridis_r",
         title="Process Window (Scan Speed vs. Laser Power vs. Avg Porosity)",
         labels={
             "scan_speed_mm_s": "Scan Speed (mm/s)",
